@@ -1,0 +1,45 @@
+{
+  "config_version": 1,
+  "telegram": {
+    "bot_token_env": "BM_DIRECT_TELEGRAM_BOT_TOKEN",
+    "default_chat_id_env": "TELEGRAM_CHAT_ID"
+  },
+  "posting": {
+    "enabled": true,
+    "default_mode": "single_chat",
+    "add_hashtags": true
+  },
+  "summary": {
+    "enabled": true,
+    "mode": "combined",
+    "interval": "24h",
+    "at": "09:00",
+    "timezone": "Europe/Moscow",
+    "pin": false
+  },
+  "peers": [
+    {
+      "radio_id": 123456789,
+      "groups": [
+        {
+          "tg": 91,
+          "slot": 1,
+          "label": "TG91",
+          "hashtag": "#TG91",
+          "destination": {
+            "type": "chat"
+          }
+        },
+        {
+          "tg": 92,
+          "slot": 2,
+          "label": "TG92",
+          "hashtag": "#TG92",
+          "destination": {
+            "type": "chat"
+          }
+        }
+      ]
+    }
+  ]
+}
