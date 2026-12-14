@@ -46,3 +46,20 @@ recordings/
 .DS_Store
 .idea/
 .vscode/
+
+# Private runtime, local configuration and review artifacts
+/data/
+.env.*
+!.env.example
+/configs/*.json
+!/configs/*.example.json
+*.raw
+*.pcm
+*.flac
+*.m4a
+*.opus
+*.txt
+*.jsonl
+*.pem
+*.key
+/dmr_ambe33_to_wav_neo

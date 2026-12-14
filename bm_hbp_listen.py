@@ -139,18 +139,18 @@ def main() -> int:
     p.add_argument("--pistar-host", default=os.getenv("PISTAR_HOST", ""))
     p.add_argument("--pistar-user", default="pi-star")
     p.add_argument("--pistar-login-password", default=os.getenv("PISTAR_LOGIN_PASSWORD", ""))
-    p.add_argument("--callsign", default="NOCALL")
+    p.add_argument("--callsign", default=os.getenv("BM_CALLSIGN") or "NOCALL")
     p.add_argument("--rx-freq", default="438025000")
     p.add_argument("--tx-freq", default="430425000")
     p.add_argument("--tx-power", default="01")
     p.add_argument("--colorcode", default="1")
-    p.add_argument("--latitude", default="0.00000")
-    p.add_argument("--longitude", default="0.000000")
+    p.add_argument("--latitude", default=os.getenv("BM_LATITUDE", "0.00000"))
+    p.add_argument("--longitude", default=os.getenv("BM_LONGITUDE", "0.000000"))
     p.add_argument("--height", default="0")
-    p.add_argument("--location", default="")
-    p.add_argument("--description", default="DMRLogger")
+    p.add_argument("--location", default=os.getenv("BM_LOCATION", ""))
+    p.add_argument("--description", default=os.getenv("BM_DESCRIPTION", "DMRLogger"))
     p.add_argument("--slots", default="3", help="1=slot1, 2=slot2, 3=both; Pi-Star sends 3 when both network slots are enabled")
-    p.add_argument("--url", default="")
+    p.add_argument("--url", default=os.getenv("BM_URL", ""))
     p.add_argument("--software-id", default="20240210_PS4")
     p.add_argument("--package-id", default="MMDVM_Nano_hotSPOT")
     p.add_argument("--options", default="", help="Optional RPTO options string. Leave empty unless known-good.")
@@ -232,7 +232,7 @@ def main() -> int:
                 continue
             if cmd4 == MSTPONG_PREFIX:
                 continue
-            if cmd4 == DMRD:
+            if cmd4 == DMRD and len(pkt) >= 53:
                 frames += 1
                 d = parse_dmrd(pkt)
                 if d["call_type"] == "group" and int(d["dst_id"]) == args.tg:
@@ -240,7 +240,7 @@ def main() -> int:
                     sid = int(d["stream_id"])
                     st = streams.setdefault(sid, {"rf_src": d["rf_src"], "dst_id": d["dst_id"], "start": time.time(), "frames": 0})
                     st["frames"] = int(st["frames"]) + 1
-                    # frame_type 1 = data sync, dtype 1 voice header / 2 terminator; frame_type 0 = voice, dtype 0..5 bursts
+                    # Types 0 and 1 carry voice. Type 2 carries data sync (1 header, 2 terminator).
                     print(f"[{ts()}] DMRD tg={d['dst_id']} src={d['rf_src']} slot={d['slot']} stream={sid} ft={d['frame_type']} dv={d['dtype_vseq']} seq={d['seq']}", flush=True)
                     if raw_fh:
                         raw_fh.write(bytes(d["raw53"]))

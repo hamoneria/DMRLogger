@@ -61,15 +61,20 @@ stop_child() {
 }
 
 log "direct_poster supervisor start heartbeat=$HEARTBEAT_FILE max_stale=${MAX_STALE_SECONDS}s"
+if [[ -x /opt/venv/bin/python && "$APP_DIR" == /app ]]; then
+  runtime=(/opt/venv/bin/python)
+else
+  runtime=(uv run --with faster-whisper)
+fi
 while true; do
   rm -f "$HEARTBEAT_FILE"
   log "direct_poster run start"
-  uv run --with faster-whisper post_direct_recordings_telegram.py \
+  "${runtime[@]}" post_direct_recordings_telegram.py \
     --recordings-dir "$RECORDINGS_DIR" \
     --routes-config "$ROUTES_CONFIG" \
     --state-file "$STATE_FILE" \
     --decoder "$DECODER" \
-    --poll "${BM_POSTER_POLL:-5}" \
+    --poll "${BM_POSTER_POLL:-1}" \
     --min-duration "${BM_MIN_DURATION:-3}" \
     --max-per-loop "${BM_POSTER_MAX_PER_LOOP:-2}" \
     --heartbeat-file "$HEARTBEAT_FILE" \

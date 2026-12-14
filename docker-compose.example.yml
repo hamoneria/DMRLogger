@@ -14,6 +14,12 @@ services:
     restart: unless-stopped
     environment:
       BM_MASTER: ${BM_MASTER:-2503.master.brandmeister.network}
+      BM_CALLSIGN: ${BM_CALLSIGN:-NOCALL}
+      BM_LATITUDE: ${BM_LATITUDE:-0.00000}
+      BM_LONGITUDE: ${BM_LONGITUDE:-0.000000}
+      BM_LOCATION: ${BM_LOCATION:-}
+      BM_DESCRIPTION: ${BM_DESCRIPTION:-DMRLogger}
+      BM_URL: ${BM_URL:-}
       BM_PORT: ${BM_PORT:-62031}
       BM_RADIO_ID: ${BM_RADIO_ID:?set BM_RADIO_ID in .env}
       BM_HOTSPOT_PASSWORD: ${BM_HOTSPOT_PASSWORD:?set BM_HOTSPOT_PASSWORD in .env}
@@ -24,7 +30,7 @@ services:
       BM_RECORDER_HEARTBEAT_FILE: /data/state/recorder.heartbeat.json
       BM_RECORDER_MAX_STALE_SECONDS: ${BM_RECORDER_MAX_STALE_SECONDS:-180}
       BM_ROUTES_CONFIG: /config/bm_direct_routes.json
-      BM_AMBE_DECODER: /app/dmr_ambe33_to_wav
+      BM_AMBE_DECODER: /usr/local/bin/dmr_ambe33_to_wav
     volumes:
       - ./data:/data
       - ./configs/bm_direct_routes.json:/config/bm_direct_routes.json:ro
@@ -42,8 +48,8 @@ services:
     depends_on:
       - recorder
     environment:
-      BM_DIRECT_TELEGRAM_BOT_TOKEN: ${BM_DIRECT_TELEGRAM_BOT_TOKEN:?set BM_DIRECT_TELEGRAM_BOT_TOKEN in .env}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID in .env}
+      BM_DIRECT_TELEGRAM_BOT_TOKEN: ${BM_DIRECT_TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       BM_RECORDINGS_DIR: /data/recordings
       BM_STATE_DIR: /data/state
       BM_LOG_DIR: /data/logs
@@ -51,7 +57,14 @@ services:
       BM_POSTER_MAX_STALE_SECONDS: ${BM_POSTER_MAX_STALE_SECONDS:-900}
       BM_ROUTES_CONFIG: /config/bm_direct_routes.json
       BM_POSTER_STATE_FILE: ${BM_POSTER_STATE_FILE:-/data/state/bm_direct_dmrlogs_state.json}
-      BM_AMBE_DECODER: /app/dmr_ambe33_to_wav
+      BM_AMBE_DECODER: /usr/local/bin/dmr_ambe33_to_wav
+      BM_PLAYBACK_DECODER: ${BM_PLAYBACK_DECODER:-auto}
+      BM_TRANSCRIBE_PROVIDER: ${BM_TRANSCRIBE_PROVIDER:-faster-whisper}
+      BM_TRANSCRIBE_COMMAND: ${BM_TRANSCRIBE_COMMAND:-}
+      BM_POST_LANGUAGE: ${BM_POST_LANGUAGE:-ru}
+      BM_TRANSCRIBE_LANGUAGE: ${BM_TRANSCRIBE_LANGUAGE:-}
+      BM_WHISPER_THREADS: ${BM_WHISPER_THREADS:-0}
+      BM_POSTER_POLL: ${BM_POSTER_POLL:-1}
       WHISPER_MODEL: ${WHISPER_MODEL:-base}
     volumes:
       - ./data:/data
@@ -112,6 +125,7 @@ services:
       BM_RETENTION_DAYS: ${BM_RETENTION_DAYS:-14}
       BM_RETENTION_MAX_BYTES: ${BM_RETENTION_MAX_BYTES:-5G}
       BM_RETENTION_MIN_FREE_BYTES: ${BM_RETENTION_MIN_FREE_BYTES:-1G}
+      BM_RETENTION_PROTECT_SECONDS: ${BM_RETENTION_PROTECT_SECONDS:-300}
       BM_RETENTION_DRY_RUN: ${BM_RETENTION_DRY_RUN:-0}
       BM_CLEANUP_INTERVAL_SECONDS: ${BM_CLEANUP_INTERVAL_SECONDS:-3600}
     volumes:

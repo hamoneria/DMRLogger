@@ -280,10 +280,8 @@ def test_send_transcript_false_saves_transcript_but_does_not_post_text(monkeypat
     calls = []
 
     def fake_ensure_media(path, args):
-        txt.write_text("кривая расшифровка, но нужна для summary\n", encoding="utf-8")
         meta = poster.load_json(path)
         meta["mp3_path"] = str(mp3)
-        meta["transcript_path"] = str(txt)
         poster.save_json(path, meta)
         return meta, mp3, txt
 
@@ -292,10 +290,12 @@ def test_send_transcript_false_saves_transcript_but_does_not_post_text(monkeypat
         return {"message_id": len(calls)}
 
     monkeypatch.setattr(poster, "ensure_media", fake_ensure_media)
+    monkeypatch.setattr(poster, "recognize", lambda *args: "test transcript")
+    monkeypatch.setattr(poster, "enrich_radioid", lambda meta, state: meta)
     monkeypatch.setattr(poster, "tg_api", fake_tg_api)
 
     args = argparse.Namespace(
-        transcribe=True,
+        transcribe=True, decoder=tmp_path / "decoder", model="base",
         min_duration=3.0,
         chat_id="-100fallback",
         tg="91",
@@ -304,7 +304,7 @@ def test_send_transcript_false_saves_transcript_but_does_not_post_text(monkeypat
 
     assert poster.process_one(meta_path, args, state, "token", route_map, telegram_cfg, cfg["posting"]) is True
 
-    assert txt.exists()
+    assert txt.read_text().strip() == "test transcript"
     assert [call[0] for call in calls] == ["sendAudio"]
     entry = state[str(meta_path)]
     assert entry["audio_message_id"] == 1

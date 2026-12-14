@@ -99,6 +99,7 @@ def parse_routes_config(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[tuple
             if isinstance(route.get("summary"), dict):
                 route_summary.update(route["summary"])
             route.setdefault("language", normalize_language(route.get("language") or route_summary.get("language")))
+            route["_use_llm"] = route_summary.get("use_llm", True)
             out[(int(route["tg"]), int(route["slot"]))] = route
     return cfg.get("telegram", {}), out, summary_cfg
 
@@ -198,6 +199,7 @@ def collect_payload(args: argparse.Namespace) -> dict[str, Any]:
             "label": route.get("label") or f"TG{tg}",
             "message_thread_id": route.get("message_thread_id"),
             "language": normalize_language(route.get("language")),
+            "use_llm": route.get("_use_llm", True),
             "count": 0,
             "total_seconds": 0.0,
             "speakers": {},
@@ -527,7 +529,7 @@ def summarize(args: argparse.Namespace) -> int:
             continue
         text = None
         provider = str(args.summary_provider or "gemini").lower()
-        if not args.no_gemini:
+        if not args.no_gemini and routes[key].get("use_llm", True):
             try:
                 if provider == "openrouter":
                     try:
@@ -535,7 +537,7 @@ def summarize(args: argparse.Namespace) -> int:
                     except Exception as openrouter_exc:
                         print(
                             f"summary provider failure route={key} provider=openrouter: "
-                            f"{type(openrouter_exc).__name__}: {openrouter_exc}",
+                            f"{type(openrouter_exc).__name__}",
                             file=sys.stderr,
                         )
                         try:
@@ -543,7 +545,7 @@ def summarize(args: argparse.Namespace) -> int:
                         except Exception as gemini_exc:
                             print(
                                 f"summary provider failure route={key} provider=gemini: "
-                                f"{type(gemini_exc).__name__}: {gemini_exc}",
+                                f"{type(gemini_exc).__name__}",
                                 file=sys.stderr,
                             )
                             text = fallback_summary(payload, key)
@@ -554,7 +556,7 @@ def summarize(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print(
                     f"summary provider failure route={key} provider={provider}: "
-                    f"{type(exc).__name__}: {exc}",
+                    f"{type(exc).__name__}",
                     file=sys.stderr,
                 )
                 text = fallback_summary(payload, key)

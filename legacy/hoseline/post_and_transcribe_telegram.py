@@ -212,6 +212,8 @@ def main() -> int:
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN not found in env")
     args = parse_args()
+    if not args.chat_id:
+        raise SystemExit("Set TELEGRAM_CHAT_ID or --chat-id")
     args.recordings_dir.mkdir(parents=True, exist_ok=True)
     if args.ignore_existing_on_start:
         state = load_json(args.state_file)

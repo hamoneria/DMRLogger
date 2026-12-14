@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, socket, time, datetime as dt
+import argparse, os, socket, time, datetime as dt
 
 DMRD=b'DMRD'
 DMRC=b'DMRC'
@@ -37,7 +37,7 @@ def main():
     p.add_argument('--radio-id',type=int,required=True)
     p.add_argument('--tg',type=int,default=91)
     p.add_argument('--duration',type=float,default=120)
-    p.add_argument('--callsign',default='NOCALL')
+    p.add_argument('--callsign',default=os.getenv('BM_CALLSIGN') or 'NOCALL')
     p.add_argument('--rx-freq',default='438025000')
     p.add_argument('--tx-freq',default='430425000')
     p.add_argument('--tx-power',default='01')

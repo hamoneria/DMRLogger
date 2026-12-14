@@ -78,6 +78,11 @@ class StreamRec:
     header_frames: int = 0
     terminator_frames: int = 0
     data_sync_frames: int = 0
+    voice_sync_frames: int = 0
+    missing_voice_frames: int = 0
+    duplicate_or_late_frames: int = 0
+    voice_gaps: list[tuple[int, int]] = field(default_factory=list)
+    last_voice_seq: int | None = None
     first_seq: int | None = None
     last_seq: int | None = None
     frame_types: dict[str, int] = field(default_factory=dict)
@@ -109,12 +114,24 @@ class StreamRec:
         # Save full on-wire DMRD UDP payload (usually 55 bytes from BM; 53-byte core + optional RSSI bytes).
         self.raw_fh.write(pkt)
         self.raw_fh.flush()
-        if ft == 0:
-            # Voice bursts carry the 33-byte DMR payload at offsets 20:53 in the DMRD packet.
+        # Both ordinary voice and burst A (voice sync) carry three AMBE frames.
+        if ft in (0, 1):
+            if self.last_voice_seq is not None:
+                delta = (seq - self.last_voice_seq) % 256
+                if delta == 0 or delta >= 248:
+                    self.duplicate_or_late_frames += 1
+                    return
+                # Bound concealment to short gaps. Larger jumps may be sequence resets.
+                if 1 < delta <= 11:
+                    self.voice_gaps.append((self.voice_frames, delta - 1))
+                    self.missing_voice_frames += delta - 1
+            self.last_voice_seq = seq
+            self.voice_sync_frames += int(ft == 1)
             self.voice_frames += 1
             self.ambe_fh.write(pkt[20:53])
             self.ambe_fh.flush()
         else:
+            self.last_voice_seq = None
             self.data_sync_frames += 1
             if dv == 1:
                 self.header_frames += 1
@@ -125,7 +142,7 @@ class StreamRec:
         self.raw_fh.close()
         self.ambe_fh.close()
         finished_at = utc_now()
-        approx_audio_seconds = round(self.voice_frames * 0.06, 2)
+        approx_audio_seconds = round((self.voice_frames + self.missing_voice_frames) * 0.06, 2)
         meta = {
             "source": "brandmeister-hbp",
             "stream_id": self.stream_id,
@@ -139,6 +156,10 @@ class StreamRec:
             "close_reason": reason,
             "frames_total": self.frames_total,
             "voice_frames": self.voice_frames,
+            "voice_sync_frames": self.voice_sync_frames,
+            "voice_gaps": self.voice_gaps,
+            "missing_voice_frames": self.missing_voice_frames,
+            "duplicate_or_late_frames": self.duplicate_or_late_frames,
             "header_frames": self.header_frames,
             "terminator_frames": self.terminator_frames,
             "data_sync_frames": self.data_sync_frames,
@@ -219,9 +240,7 @@ def connect_hbp(args: argparse.Namespace, password: str) -> tuple[socket.socket,
 
 
 def is_terminator(d: dict[str, object]) -> bool:
-    # In observed BM traffic the final frame appears as frame_type=2,dtype=2;
-    # keep the broader dtype=2 test for compatibility with other HBP variants.
-    return int(d["dtype_vseq"]) == 2 and int(d["frame_type"]) in {1, 2}
+    return int(d["dtype_vseq"]) == 2 and int(d["frame_type"]) == 2
 
 
 def main() -> int:
@@ -241,18 +260,18 @@ def main() -> int:
     p.add_argument("--pistar-user", default="pi-star")
     p.add_argument("--pistar-login-password", default=os.getenv("PISTAR_LOGIN_PASSWORD", ""))
     # RPTC fields; defaults mirror the captured Pi-Star config.
-    p.add_argument("--callsign", default="NOCALL")
+    p.add_argument("--callsign", default=os.getenv("BM_CALLSIGN") or "NOCALL")
     p.add_argument("--rx-freq", default="438025000")
     p.add_argument("--tx-freq", default="430425000")
     p.add_argument("--tx-power", default="01")
     p.add_argument("--colorcode", default="1")
-    p.add_argument("--latitude", default="0.00000")
-    p.add_argument("--longitude", default="0.000000")
+    p.add_argument("--latitude", default=os.getenv("BM_LATITUDE", "0.00000"))
+    p.add_argument("--longitude", default=os.getenv("BM_LONGITUDE", "0.000000"))
     p.add_argument("--height", default="0")
-    p.add_argument("--location", default="")
-    p.add_argument("--description", default="DMRLogger")
+    p.add_argument("--location", default=os.getenv("BM_LOCATION", ""))
+    p.add_argument("--description", default=os.getenv("BM_DESCRIPTION", "DMRLogger"))
     p.add_argument("--slots", default="3")
-    p.add_argument("--url", default="")
+    p.add_argument("--url", default=os.getenv("BM_URL", ""))
     p.add_argument("--software-id", default="20240210_PS4")
     p.add_argument("--package-id", default="MMDVM_Nano_hotSPOT")
     p.add_argument("--heartbeat-file", type=Path, default=None, help="Write liveness heartbeat JSON for supervisors/healthchecks")
@@ -331,6 +350,8 @@ def main() -> int:
                 print(f"[{local_ts()}] MSTNAK: {pkt!r}", flush=True)
                 continue
             if cmd4 == MSTPONG_PREFIX or cmd4 == RPTACK_PREFIX:
+                continue
+            if cmd4 == DMRD and len(pkt) < 53:
                 continue
             if cmd4 != DMRD:
                 print(f"[{local_ts()}] other packet {pkt[:16]!r} len={len(pkt)}", flush=True)

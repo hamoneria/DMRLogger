@@ -9,14 +9,17 @@ import datetime as dt
 import json
 import mimetypes
 import os
-import subprocess
 import time
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
+
+from dmr_audio import prepare_audio
+from dmr_speech import recognize, save_transcript, speech_language
 
 APP_DIR = Path(os.getenv("BM_APP_DIR", Path(__file__).resolve().parent))
 DEFAULT_RECORDINGS_DIR = Path(os.getenv("BM_RECORDINGS_DIR", APP_DIR / "recordings"))
@@ -41,6 +44,15 @@ def load_json(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def read_state(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("Invalid poster state")
+    return state
 
 
 def save_json(path: Path, data: Any) -> None:
@@ -87,6 +99,7 @@ def parse_routes_config(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[tuple
             route = dict(group)
             route.setdefault("posting", {})
             route["_posting_cfg"] = dict(posting_cfg)
+            route["_transcription_language"] = cfg.get("transcription_language")
             route.setdefault("language", route_language(route, posting_cfg))
             route_map[(int(route["tg"]), int(route["slot"]))] = route
     return cfg.get("telegram", {}), route_map
@@ -257,10 +270,6 @@ def tg_api(token: str, method: str, fields: dict[str, Any], files: dict[str, Pat
     raise RuntimeError(f"Telegram {method} failed after retries: {last_exc}")
 
 
-def run(cmd: list[str]) -> None:
-    subprocess.run(cmd, check=True)
-
-
 def lookup_radioid(radio_id: object, cache: dict[str, Any]) -> dict[str, Any]:
     rid = str(radio_id or "").strip()
     if not rid or rid == "?":
@@ -312,46 +321,11 @@ def location_line(meta: dict[str, Any]) -> str:
     return city or country
 
 
-def transcribe(path: Path, model_name: str, language: str = "ru") -> str:
-    from faster_whisper import WhisperModel
-    lang = normalize_language(language)
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(
-        str(path),
-        language=lang,
-        vad_filter=True,
-        beam_size=5,
-        condition_on_previous_text=False,
-    )
-    text = " ".join(seg.text.strip() for seg in segments).strip()
-    if text:
-        return text
-    if lang == "en":
-        return "Transcription failed: speech was not recognized or the recording is too noisy/short."
-    return "Расшифровка не получилась: речь не распознана или запись слишком шумная/короткая."
-
-
 def ensure_media(meta_path: Path, args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path]:
     meta = load_json(meta_path)
-    base = meta_path.with_suffix("")
-    ambe = Path(meta.get("ambe33_path") or base.with_suffix(".ambe33"))
-    wav = base.with_suffix(".wav")
-    mp3 = base.with_suffix(".mp3")
-    txt = base.with_suffix(".txt")
-    if not ambe.exists():
-        raise FileNotFoundError(ambe)
-    if not wav.exists() or wav.stat().st_mtime < ambe.stat().st_mtime:
-        run([str(args.decoder), str(ambe), str(wav)])
-    if not mp3.exists() or mp3.stat().st_mtime < wav.stat().st_mtime:
-        run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav), "-ar", "16000", "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "48k", str(mp3)])
-    if args.transcribe and (not txt.exists() or txt.stat().st_mtime < mp3.stat().st_mtime):
-        txt.write_text(transcribe(mp3, args.model, getattr(args, "language", "ru")) + "\n", encoding="utf-8")
-    meta["wav_path"] = str(wav)
-    meta["mp3_path"] = str(mp3)
-    if txt.exists():
-        meta["transcript_path"] = str(txt)
+    _, mp3, _ = prepare_audio(meta, meta_path.with_suffix(""), args.decoder)
     save_json(meta_path, meta)
-    return meta, mp3, txt
+    return meta, mp3, meta_path.with_suffix(".txt")
 
 
 def format_msk_time(value: object) -> str:
@@ -431,80 +405,117 @@ def ignore_existing(args: argparse.Namespace, state: dict[str, Any]) -> int:
     return skipped
 
 
-def process_one(meta_path: Path, args: argparse.Namespace, state: dict[str, Any], token: str, route_map: dict[tuple[int, int], dict[str, Any]], telegram_cfg: dict[str, Any] | None = None, posting_cfg: dict[str, Any] | None = None) -> bool:
-    key = str(meta_path)
-    entry = state.setdefault(key, {})
-    if entry.get("skipped"):
-        return False
-    meta0 = load_json(meta_path)
-    route0 = route_for(meta0, route_map)
-    if route_map and not route0:
-        return False
-    post_language = route_language(route0, posting_cfg or route0.get("_posting_cfg") or {})
-    setattr(args, "language", post_language)
-    send_transcript = should_send_transcript(route0, posting_cfg or route0.get("_posting_cfg"), bool(args.transcribe))
-    if entry.get("audio_message_id") and (entry.get("transcript_message_id") or not send_transcript):
-        return False
-    dur = float(meta0.get("approx_audio_seconds") or meta0.get("duration_seconds") or 0)
-    if dur and dur < args.min_duration:
-        entry["skipped"] = True
-        entry["skip_reason"] = f"short recording: {dur:.2f}s < {args.min_duration:.2f}s"
+def finish_transcript(path: Path, state: dict, args: argparse.Namespace, token: str,
+                      text: str, send: bool, language: str) -> None:
+    entry = state[str(path)]
+    txt = path.with_suffix(".txt")
+    save_transcript(txt, text)
+    meta = load_json(path)
+    meta["transcript_path"] = str(txt)
+    save_json(path, meta)
+    entry["transcript_status"] = "ready" if text else "unrecognized"
+    # Freeze visibility at audio publication. A later config change must never
+    # expose an old local transcript or redirect it into a different chat.
+    if text and send and entry.get("publish_transcript") and not entry.get("transcript_message_id"):
         save_json(args.state_file, state)
-        print(f"[skip] {meta_path} {entry['skip_reason']}", flush=True)
-        return True
-    meta, mp3, txt = ensure_media(meta_path, args)
-    meta = enrich_radioid(meta, state)
-    save_json(meta_path, meta)
-    save_json(args.state_file, state)
-    route = route_for(meta, route_map)
-    post_language = route_language(route, posting_cfg or route.get("_posting_cfg") or {})
-    send_transcript = should_send_transcript(route, posting_cfg or route.get("_posting_cfg"), bool(args.transcribe))
-    dest = resolve_route_destination(route, telegram_cfg or {}, posting_cfg or route.get("_posting_cfg") or {}, args.chat_id)
-    if not dest.get("enabled"):
-        entry["skipped"] = True
-        entry["skip_reason"] = "posting disabled for route"
-        save_json(args.state_file, state)
-        return True
-    chat_id = dest.get("chat_id") or ""
-    if not chat_id:
-        raise RuntimeError("Telegram chat_id not configured; set --chat-id, telegram.default_chat_id_env, destination.chat_id_env, or route chat_id")
-    route_for_caption = dict(route)
-    route_for_caption.update({"hashtag": dest.get("hashtag"), "add_hashtags": dest.get("add_hashtags")})
-    if not entry.get("audio_message_id"):
-        dur = meta.get("approx_audio_seconds") or meta.get("duration_seconds") or "?"
-        if isinstance(dur, (int, float)):
-            dur = f"{float(dur):.1f}s"
-        label = route.get("label") or meta.get("label") or f"TG{meta.get('talkgroup', args.tg)}"
-        op = operator_line(meta)
         fields = add_thread({
-            "chat_id": chat_id,
-            "caption": build_caption(meta, route_for_caption),
-            "performer": op,
-            "title": f"{label} · {dur}",
-        }, dest)
-        result = tg_api(token, "sendAudio", fields, {"audio": mp3})
-        entry["audio_message_id"] = result["message_id"]
-        entry["chat_id"] = str(chat_id)
-        if dest.get("message_thread_id") is not None:
-            entry["message_thread_id"] = int(dest["message_thread_id"])
-        entry["talkgroup"] = meta.get("talkgroup")
-        entry["slot"] = meta.get("slot")
-        entry["label"] = label
-        entry["callsign"] = meta.get("callsign")
-        entry["operator_name"] = meta.get("operator_name")
-        save_json(args.state_file, state)
-        print(f"[sent-audio] {mp3} chat_id={chat_id} thread={dest.get('message_thread_id')}", flush=True)
-    if send_transcript and not entry.get("transcript_message_id"):
-        fields = add_thread({
-            "chat_id": chat_id,
-            "text": transcript_message(txt, post_language),
-        }, dest)
+            "chat_id": entry["chat_id"],
+            "reply_to_message_id": entry["audio_message_id"],
+            "text": transcript_message(txt, language),
+        }, entry)
         result = tg_api(token, "sendMessage", fields)
         entry["transcript_message_id"] = result["message_id"]
-        if dest.get("message_thread_id") is not None:
-            entry["transcript_message_thread_id"] = int(dest["message_thread_id"])
+        if "message_thread_id" in entry:
+            entry["transcript_message_thread_id"] = entry["message_thread_id"]
+    entry["transcript_status"] = "done" if text else "unrecognized"
+    entry.pop("retry_after", None)
+    entry.pop("last_error", None)
+    save_json(args.state_file, state)
+
+
+def process_one(meta_path: Path, args: argparse.Namespace, state: dict[str, Any], token: str,
+                route_map: dict, telegram_cfg: dict | None = None, posting_cfg: dict | None = None,
+                pool: ThreadPoolExecutor | None = None, jobs: dict[str, Future] | None = None) -> bool:
+    key = str(meta_path)
+    entry = state.setdefault(key, {})
+    status = entry.get("transcript_status")
+    if entry.get("skipped") or status in ("done", "unrecognized", "disabled"):
+        return False
+    if entry.get("retry_after", 0) > time.time():
+        return False
+    if entry.get("audio_message_id") and not status:
+        # Old versions did not distinguish a private transcript from an interrupted post.
+        return False
+    if jobs is not None and key in jobs and not jobs[key].done():
+        return False
+    meta = load_json(meta_path)
+    route = route_for(meta, route_map)
+    if route_map and not route:
+        return False
+    post_language = route_language(route, posting_cfg)
+    send = should_send_transcript(route, posting_cfg, bool(args.transcribe))
+    dest = resolve_route_destination(route, telegram_cfg or {}, posting_cfg, args.chat_id)
+    send = send and dest["enabled"]
+    if status and (entry.get("chat_id") != dest["chat_id"] or
+                   entry.get("message_thread_id") != dest["message_thread_id"]):
+        send = False
+    if not status:
+        dur = float(meta.get("approx_audio_seconds") or meta.get("duration_seconds") or 0)
+        if dur and dur < args.min_duration:
+            entry.update(skipped=True, skip_reason=f"short recording: {dur:.2f}s < {args.min_duration:.2f}s")
+            save_json(args.state_file, state)
+            return True
+        chat_id = dest.get("chat_id") or ""
+        if dest["enabled"] and not chat_id:
+            raise RuntimeError("Telegram chat_id not configured")
+        meta, mp3, _ = ensure_media(meta_path, args)
+        if dest["enabled"]:
+            meta = enrich_radioid(meta, state)
+            save_json(meta_path, meta)
+            route_for_caption = dict(route)
+            route_for_caption.update({"hashtag": dest.get("hashtag"), "add_hashtags": dest.get("add_hashtags")})
+            dur = meta.get("approx_audio_seconds") or meta.get("duration_seconds") or "?"
+            if isinstance(dur, (int, float)):
+                dur = f"{float(dur):.1f}s"
+            label = route.get("label") or meta.get("label") or f"TG{meta.get('talkgroup', args.tg)}"
+            op = operator_line(meta)
+            fields = add_thread({
+                "chat_id": chat_id,
+                "caption": build_caption(meta, route_for_caption),
+                "performer": op,
+                "title": f"{label} · {dur}",
+            }, dest)
+            result = tg_api(token, "sendAudio", fields, {"audio": mp3})
+            entry["audio_message_id"] = result["message_id"]
+            entry["chat_id"] = str(chat_id)
+            if dest.get("message_thread_id") is not None:
+                entry["message_thread_id"] = int(dest["message_thread_id"])
+            entry["talkgroup"] = meta.get("talkgroup")
+            entry["slot"] = meta.get("slot")
+            entry["label"] = label
+            entry["callsign"] = meta.get("callsign")
+            entry["operator_name"] = meta.get("operator_name")
+        entry.update(transcript_status="pending" if args.transcribe else "disabled",
+                     publish_transcript=send)
         save_json(args.state_file, state)
-        print(f"[sent-text] {txt} chat_id={chat_id} thread={dest.get('message_thread_id')}", flush=True)
+        if not args.transcribe:
+            return True
+    elif not args.transcribe:
+        return False
+
+    txt = meta_path.with_suffix(".txt")
+    if status == "ready" and txt.exists():
+        text = txt.read_text(encoding="utf-8").strip()
+    elif pool is not None and jobs is not None:
+        if key not in jobs:
+            jobs[key] = pool.submit(recognize, meta, meta_path.with_suffix(".wav"), args.decoder,
+                                    args.model, speech_language(route, post_language))
+            return True
+        text = jobs.pop(key).result()
+    else:
+        text = recognize(meta, meta_path.with_suffix(".wav"), args.decoder, args.model,
+                         speech_language(route, post_language))
+    finish_transcript(meta_path, state, args, token, text, send, post_language)
     return True
 
 
@@ -519,26 +530,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tg", default="91")
     p.add_argument("--model", default=os.getenv("BM_WHISPER_MODEL") or os.getenv("WHISPER_MODEL", "base"))
     p.add_argument("--min-duration", type=float, default=3.0)
-    p.add_argument("--poll", type=float, default=5.0)
+    p.add_argument("--poll", type=float, default=1.0)
     p.add_argument("--max-per-loop", type=int, default=3)
     p.add_argument("--once", action="store_true")
     p.add_argument("--transcribe", action="store_true", default=True)
     p.add_argument("--no-transcribe", dest="transcribe", action="store_false")
     p.add_argument("--ignore-existing-on-start", action="store_true")
     p.add_argument("--heartbeat-file", type=Path, default=None, help="Write liveness heartbeat JSON for supervisors/healthchecks")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.max_per_loop < 1 or args.poll <= 0:
+        p.error("--max-per-loop and --poll must be positive")
+    return args
 
 
 def main() -> int:
     load_dotenv(APP_DIR / ".env")
     args = parse_args()
-    routes_cfg = load_json(args.routes_config) if args.routes_config else {}
+    # A missing or malformed routing file must never enable catch-all posting.
+    routes_cfg = json.loads(args.routes_config.read_text(encoding="utf-8"))
     telegram_cfg, route_map = parse_routes_config(routes_cfg)
+    if not route_map:
+        raise SystemExit("No routes configured")
     posting_cfg = routes_cfg.get("posting", {}) if isinstance(routes_cfg.get("posting", {}), dict) else {}
     args.chat_id = telegram_chat_id(telegram_cfg, args.chat_id)
     token_env = args.bot_token_env or telegram_cfg.get("bot_token_env") or "TELEGRAM_BOT_TOKEN"
     token = os.getenv(str(token_env))
-    if not token:
+    needs_token = any(resolve_route_destination(route, telegram_cfg, posting_cfg, args.chat_id)["enabled"]
+                      for route in route_map.values())
+    if needs_token and not token:
         raise SystemExit(f"{token_env} not found in env")
     args.recordings_dir.mkdir(parents=True, exist_ok=True)
     print(
@@ -546,34 +565,50 @@ def main() -> int:
         f"state_file={args.state_file}",
         flush=True,
     )
-    state = load_json(args.state_file)
+    state = read_state(args.state_file)
     write_heartbeat(args.heartbeat_file, "poster", state_file=str(args.state_file), recordings_dir=str(args.recordings_dir), routes=len(route_map), startup=True)
     if args.ignore_existing_on_start:
         skipped = ignore_existing(args, state)
         print(f"[startup] ignored {skipped} pre-start backlog recording(s)", flush=True)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech") as pool:
+        return run_poster(args, token or "", route_map, telegram_cfg, posting_cfg, pool)
+
+
+def run_poster(args, token, route_map, telegram_cfg, posting_cfg, pool):
+    jobs: dict[str, Future] = {}
     loop_count = 0
     while True:
         loop_count += 1
-        state = load_json(args.state_file)
+        state = read_state(args.state_file)
         processed = 0
         errors = 0
-        for meta_path in sorted(args.recordings_dir.rglob("*.json")):
+        # Completed jobs take priority. Only the main thread touches JSON and Telegram.
+        ready = [Path(key) for key, job in jobs.items() if job.done()]
+        paths = [] if args.once and loop_count > 1 else sorted(args.recordings_dir.rglob("*.json"))
+        for meta_path in dict.fromkeys(ready + paths):
             if processed >= args.max_per_loop:
                 break
+            if str(meta_path) in jobs and not meta_path.is_file():
+                jobs.pop(str(meta_path))
+                continue
             try:
-                if process_one(meta_path, args, state, token, route_map, telegram_cfg, posting_cfg):
+                if process_one(meta_path, args, state, token, route_map, telegram_cfg, posting_cfg, pool, jobs):
                     processed += 1
             except Exception as exc:
                 errors += 1
                 key = str(meta_path)
                 entry = state.setdefault(key, {})
-                entry["last_error"] = f"{type(exc).__name__}: {exc}"
+                entry["last_error"] = type(exc).__name__
+                entry["retry_after"] = time.time() + 60
                 save_json(args.state_file, state)
                 print(f"[error] {meta_path}: {entry['last_error']}", flush=True)
         write_heartbeat(args.heartbeat_file, "poster", state_file=str(args.state_file), recordings_dir=str(args.recordings_dir), loop_count=loop_count, processed=processed, errors=errors)
-        if args.once:
+        if args.once and not jobs:
             break
-        time.sleep(args.poll)
+        if jobs:
+            wait(jobs.values(), timeout=args.poll, return_when=FIRST_COMPLETED)
+        else:
+            time.sleep(args.poll)
     return 0
 
 

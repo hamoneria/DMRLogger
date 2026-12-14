@@ -154,8 +154,22 @@ def cleanup(args: argparse.Namespace) -> dict[str, Any]:
     before_bytes = total_bytes(recordings_dir)
     cutoff = now - args.keep_days * 86400 if args.keep_days > 0 else 0
 
+    # A missing finish marker can mean the recorder is still writing. Protect
+    # fresh exports and live streams even when the filesystem is nearly full.
+    grace = max(0, getattr(args, "protect_seconds", 0))
+    protected = set()
+    for group in groups:
+        if group.finished_ts:
+            if now - group.finished_ts < grace:
+                protected.add(group.base)
+        elif any(path.exists() and now - path.stat().st_mtime < max(grace, 3600)
+                 for path in group.files):
+            protected.add(group.base)
+
     selected: dict[Path, str] = {}
     for group in groups:
+        if group.base in protected:
+            continue
         if cutoff and group.age_ts and group.age_ts < cutoff:
             selected[group.base] = f"older_than_{args.keep_days}d"
 
@@ -163,7 +177,7 @@ def cleanup(args: argparse.Namespace) -> dict[str, Any]:
     max_bytes = args.max_bytes
     if max_bytes and projected_bytes > max_bytes:
         for group in groups:
-            if group.base in selected:
+            if group.base in selected or group.base in protected:
                 continue
             selected[group.base] = f"over_max_bytes_{max_bytes}"
             projected_bytes -= group.size
@@ -180,12 +194,12 @@ def cleanup(args: argparse.Namespace) -> dict[str, Any]:
             target_extra = args.min_free_bytes - free_bytes
             freed_for_min = sum(g.size for g in groups if g.base in selected)
             for group in groups:
-                if group.base in selected:
+                if freed_for_min >= target_extra:
+                    break
+                if group.base in selected or group.base in protected:
                     continue
                 selected[group.base] = f"low_free_space_min_{args.min_free_bytes}"
                 freed_for_min += group.size
-                if freed_for_min >= target_extra:
-                    break
 
     deleted_groups = 0
     deleted_files = 0
@@ -211,6 +225,7 @@ def cleanup(args: argparse.Namespace) -> dict[str, Any]:
         "max_bytes": max_bytes,
         "min_free_bytes": args.min_free_bytes,
         "groups_seen": len(groups),
+        "protected_groups": len(protected),
         "bytes_before": before_bytes,
         "bytes_after": after_bytes,
         "deleted_groups": deleted_groups,
@@ -232,6 +247,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--keep-days", type=int, default=int(os.getenv("BM_RETENTION_DAYS", str(DEFAULT_KEEP_DAYS))))
     p.add_argument("--max-bytes", type=parse_bytes, default=parse_bytes(os.getenv("BM_RETENTION_MAX_BYTES", str(DEFAULT_MAX_BYTES))))
     p.add_argument("--min-free-bytes", type=parse_bytes, default=parse_bytes(os.getenv("BM_RETENTION_MIN_FREE_BYTES", str(DEFAULT_MIN_FREE_BYTES))))
+    p.add_argument("--protect-seconds", type=int, default=int(os.getenv("BM_RETENTION_PROTECT_SECONDS", "300")),
+                   help="Minimum age after recording completion before disk pressure may evict a call")
     p.add_argument("--dry-run", action="store_true", default=os.getenv("BM_RETENTION_DRY_RUN", "0") == "1")
     p.add_argument("--apply", dest="dry_run", action="store_false", help="Actually delete files; dry-run is recommended for first use")
     p.add_argument("--report-limit", type=int, default=20)

@@ -16,13 +16,13 @@ results to Telegram topics.
 - Records configured `(Talkgroup, Timeslot)` routes.
 - Stores raw DMRD packets, extracted AMBE payloads, metadata, decoded audio, MP3,
   and transcripts.
-- Converts AMBE voice frames to WAV via `mbelib`.
+- Decodes AMBE with `mbelib` and optionally `mbelib-neo`.
 - Converts WAV to Telegram-friendly MP3 via `ffmpeg`.
 - Transcribes audio with `faster-whisper`.
 - Looks up public DMR user metadata via RadioID.net and caches it locally.
 - Posts audio and transcript messages to Telegram group topics.
 - Can collect/post daily statistics and summaries.
-- Supports Russian or English public Telegram captions/transcripts/summaries via configuration.
+- Transcribes multilingual speech with independent Russian or English message labels.
 
 ## Architecture
 
@@ -31,10 +31,9 @@ BrandMeister HBP master
   -> bm_hbp_recorder.py
   -> recordings/*.dmrd + *.ambe33 + *.json
   -> post_direct_recordings_telegram.py
-  -> dmr_ambe33_to_wav + ffmpeg + faster-whisper
-  -> RadioID.net metadata cache
-  -> Telegram Bot API / forum topics
-  -> daily_dmr_summary.py
+     -> playback WAV -> ffmpeg -> MP3 + RadioID metadata -> Telegram audio
+     -> speech WAV -> local worker -> .txt -> optional Telegram reply
+                                           -> daily_dmr_summary.py
 ```
 
 Main files:
@@ -88,7 +87,7 @@ make
 ```
 
 Edit `.env` and `configs/bm_direct_routes.json` before running. At minimum, set
-`BM_RADIO_ID`, `BM_HOTSPOT_PASSWORD`, `BM_DIRECT_TELEGRAM_BOT_TOKEN`, and the
+`BM_CALLSIGN`, `BM_RADIO_ID`, `BM_HOTSPOT_PASSWORD`, `BM_DIRECT_TELEGRAM_BOT_TOKEN`, and the
 Telegram destination/chat/topic values used by your route config.
 
 ## Configuration
@@ -141,10 +140,67 @@ Telegram layouts via `destination` in `configs/bm_direct_routes.json`:
 "posting": {"enabled": true, "default_mode": "single_chat", "add_hashtags": true, "language": "ru"}
 ```
 
+### Voice and speech recognition in 0.2
+
+The recorder keeps all six voice bursts, including voice sync. Each burst
+contains 60 ms of speech. Short sequence gaps (1–10 bursts) are marked in
+metadata and padded with silence in the WAV. Duplicate and late packets stay
+in the raw capture. Existing archives are left alone. Decoding an old
+`.ambe33` cannot recover data that only exists in its original `.dmrd`.
+
+Both decoders normalize the entire call in floating point before writing
+8 kHz mono PCM. The Docker build includes both. On bare metal run `make`
+for the classic decoder and optionally `make neo` for playback (requires
+CMake 3.20+, curl, tar and a C compiler). The latter fetches pinned source
+archives and verifies SHA-256. See the [upstream component notes](https://github.com/arancormonk/mbelib-neo/blob/main/legal/status.md)
+before redistributing binaries. The image includes decoder build inputs in
+`/usr/share/dmrlogger/sources` and omits the unused TETRA codebook data.
+
+- `BM_PLAYBACK_DECODER=auto` picks the installed neo decoder when available
+  alongside the standard decoder. Set `mbelib` or `neo` to select explicitly.
+- The poster sends audio first. One background worker reuses a CPU INT8 model
+  and transcribes classic lossless WAV. Empty or highly repetitive results
+  get one more attempt with the playback WAV if the decoder differs.
+  If neither result is usable, the poster skips the text message.
+- `WHISPER_MODEL=base` selects the model. `BM_WHISPER_THREADS=0` uses the
+  runtime default. Try `1` on a small VPS. The poster polls every second.
+- For a different locally installed engine, set `BM_TRANSCRIBE_PROVIDER=local-command`
+  and `BM_TRANSCRIBE_COMMAND` to a trusted executable path. It receives
+  `WAV_PATH LANGUAGE MODEL` as separate arguments and returns UTF-8 text on
+  stdout. Install it inside the container when using Docker. The default
+  provider is `faster-whisper`.
+
+Set `transcription_language` on a group or at the JSON root. A group takes
+priority, followed by the JSON root, then `BM_TRANSCRIBE_LANGUAGE`. If omitted,
+speech inherits the existing post language. Use a language code supported
+by the model or `auto` for detection. Detection may be unreliable on short
+transmissions. The standalone decoder accepts `--language`.
+
+```json
+{
+  "posting": {"language": "en", "send_transcript": true},
+  "transcription_language": "auto",
+  "peers": [{"radio_id": 123456789, "groups": [
+    {"tg": 91, "slot": 1, "transcription_language": "de",
+     "destination": {"type": "chat", "chat_id_env": "TELEGRAM_CHAT_ID"}},
+    {"tg": 92, "slot": 2, "posting": {"send_transcript": false},
+     "destination": {"type": "chat", "chat_id_env": "TELEGRAM_CHAT_ID"}}
+  ]}]
+}
+```
+
+**Upgrade notes.** Set your own `BM_CALLSIGN` before connecting. The placeholder
+is `NOCALL`. The app uses the process environment and project `.env` only.
+Preserve the poster state across upgrades. Pending transcripts resume after
+restart. Changing a private route to public does not post old transcripts.
+Older state entries with a delivered audio ID but no transcript status are
+treated as complete. Use `--no-transcribe` for audio only. Set
+`summary.use_llm` to `false` to keep that route's summary statistics-only.
+Disabling transcript replies alone still allows summaries to use the text.
+
 ### Public post language
 
-DMRLogger can publish Telegram captions, transcript headers, Whisper language
-hints, and daily summary prompts/fallback text in Russian or English.
+Telegram captions, transcript headers and daily summary text can be Russian or English. Speech recognition is configured separately.
 
 Set the global language in route config:
 
@@ -167,8 +223,8 @@ Use `posting.language` for per-recording audio captions/transcript posts and
 
 ### Keeping transcripts local
 
-By default the poster transcribes recordings and sends a separate Telegram text
-message with the transcript. If the ASR model is too weak/noisy for public
+If omitted, `send_transcript` defaults to true. The topics example explicitly
+sets it to false. Enable it to receive transcripts as replies to each audio post. If the ASR model is too weak/noisy for public
 posting, keep transcription enabled for archives and daily summaries but disable
 public transcript messages:
 
@@ -240,6 +296,7 @@ Minimum useful values:
 ```bash
 BM_MASTER=2503.master.brandmeister.network
 BM_PORT=62031
+BM_CALLSIGN=NOCALL
 BM_RADIO_ID=123456789
 BM_HOTSPOT_PASSWORD=change-me
 BM_DIRECT_TELEGRAM_BOT_TOKEN=123456:replace-me
@@ -289,15 +346,9 @@ or channels.
 
 ## Docker
 
-Docker is the recommended release path for normal users. The published image is
-intended to be self-contained: it includes Python, `uv`, `ffmpeg`, `mbelib`, the
-compiled `dmr_ambe33_to_wav` decoder, Python dependencies, and the default
-Faster-Whisper model (`base`) baked into the image.
-
-That means a user of the published image only needs Docker, configuration files,
-secrets, and persistent volumes. They do **not** need to install Python, build
-`mbelib`, install `ffmpeg`, or wait for the Whisper model to download at first
-startup.
+The Linux x86-64 image includes both voice decoders, FFmpeg and the
+Faster-Whisper Base model. To install without registry access, download
+the image and its checksum from the [0.2.0 release](https://github.com/hamoneria/DMRLogger/releases/tag/v0.2.0).
 
 ### Production quick start with a published image
 
@@ -306,15 +357,19 @@ Create a small runtime directory; it does not need to be a git checkout:
 ```bash
 mkdir dmrlogger
 cd dmrlogger
+release=https://github.com/hamoneria/DMRLogger/releases/download/v0.2.0
+curl -fLO "$release/dmrlogger-0.2.0-linux-amd64.tar.gz"
+curl -fLO "$release/SHA256SUMS"
+sha256sum -c SHA256SUMS && docker load -i dmrlogger-0.2.0-linux-amd64.tar.gz
 ```
 
 Download or copy these files from the repository:
 
 ```bash
-curl -O https://raw.githubusercontent.com/hamoneria/DMRLogger/main/.env.example
-curl -O https://raw.githubusercontent.com/hamoneria/DMRLogger/main/docker-compose.example.yml
+curl -O https://raw.githubusercontent.com/hamoneria/DMRLogger/v0.2.0/.env.example
+curl -O https://raw.githubusercontent.com/hamoneria/DMRLogger/v0.2.0/docker-compose.example.yml
 mkdir -p configs
-curl -o configs/bm_direct_routes.example.json   https://raw.githubusercontent.com/hamoneria/DMRLogger/main/configs/bm_direct_routes.example.json
+curl -o configs/bm_direct_routes.example.json   https://raw.githubusercontent.com/hamoneria/DMRLogger/v0.2.0/configs/bm_direct_routes.example.json
 ```
 
 Prepare local config files:
@@ -326,16 +381,17 @@ nano .env
 nano configs/bm_direct_routes.json
 ```
 
-Set the image name in `.env` if needed:
+Set the loaded image name in `.env`. Enter your own station details, group
+numbers and Telegram destinations before starting the services.
 
 ```bash
-DMRLOGGER_IMAGE=ghcr.io/hamoneria/dmrlogger:latest
+DMRLOGGER_IMAGE=ghcr.io/hamoneria/dmrlogger:0.2.0
 ```
 
 Start recorder and poster:
 
 ```bash
-docker compose -f docker-compose.example.yml up -d
+docker compose -f docker-compose.example.yml up --pull never -d
 ```
 
 Watch logs:
@@ -529,6 +585,11 @@ Note: Docker healthchecks mark containers unhealthy, while the internal supervis
 
 
 ## Retention and disk cleanup
+
+The cleaner protects completed calls for `BM_RETENTION_PROTECT_SECONDS` (default 300).
+Unfinished groups are protected for at least an hour after the last write.
+These protections take priority over space limits.
+
 
 Long-running recorders must have retention. The project includes
 `cleanup_recordings.py` and `run_cleanup.sh` to remove old recording artifacts and

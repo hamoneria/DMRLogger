@@ -262,3 +262,25 @@ def test_openrouter_default_model_is_free_router(monkeypatch):
 
     assert args.summary_provider == "openrouter"
     assert args.openrouter_model == "openrouter/free"
+
+
+def test_route_can_disable_cloud_summary(tmp_path, monkeypatch):
+    import argparse
+    import json
+
+    daily = load_daily()
+    monkeypatch.setattr(daily, "load_dotenv", lambda path: None)
+    routes = tmp_path / "routes.json"
+    routes.write_text(json.dumps({
+        "summary": {"use_llm": True},
+        "peers": [{"groups": [{"tg": 1, "slot": 1, "summary": {"use_llm": False}}]}],
+    }))
+    args = argparse.Namespace(routes_config=routes, poster_state=tmp_path / "state.json",
+                              recordings_dir=tmp_path / "recordings", hours=24, route_key=None,
+                              summary_provider="openrouter", no_gemini=False, output_dir=None,
+                              gemini_model="test", openrouter_model="test")
+    calls = []
+    monkeypatch.setattr(daily, "openrouter_summary", lambda *args: calls.append("router"))
+    monkeypatch.setattr(daily, "gemini_summary", lambda *args: calls.append("gemini"))
+    assert daily.summarize(args) == 0
+    assert not calls

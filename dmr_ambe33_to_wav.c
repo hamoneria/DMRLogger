@@ -3,7 +3,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include "mbelib.h"
+#ifdef USE_MBELIB_NEO
+#include <mbelib-neo/mbelib.h>
+#else
+#include <mbelib.h>
+#endif
 
 static const int rW[36] = {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,2,0,2,0,2,0,2,0,2,0,2,0,2};
 static const int rX[36] = {23,10,22,9,21,8,20,7,19,6,18,5,17,4,16,3,15,2,14,1,13,0,12,10,11,9,10,8,9,7,8,6,7,5,6,4};
@@ -28,60 +32,81 @@ static void fill_frame(char fr[4][24], const uint8_t *dibits, int *idx, int star
     }
 }
 
-static void decode_ambe(char ambe_fr[4][24], short *audio_out, int *errs, int *errs2,
-                        mbe_parms *cur_mp, mbe_parms *prev_mp, mbe_parms *prev_mp_enhanced){
-    char ambe_d[49]; char err_str[64];
-    memset(ambe_d,0,sizeof(ambe_d)); memset(err_str,0,sizeof(err_str));
-    *errs = mbe_eccAmbe3600x2450C0(ambe_fr);
-    mbe_demodulateAmbe3600x2450Data(ambe_fr);
-    *errs2 = *errs + mbe_eccAmbe3600x2450Data(ambe_fr, ambe_d);
-    mbe_processAmbe2450Data(audio_out, errs, errs2, err_str, ambe_d, cur_mp, prev_mp, prev_mp_enhanced, 3);
+static int decode_frame(char frame[4][24], float *pcm, mbe_parms *cur,
+                        mbe_parms *prev, mbe_parms *enh) {
+    char bits[49] = {0};
+#ifdef USE_MBELIB_NEO
+    return mbe_processAmbe3600x2450Framef(pcm, NULL, frame, bits, cur, prev, enh);
+#else
+    int errors = 0, total = 0;
+    char status[64] = {0};
+    mbe_processAmbe3600x2450Framef(pcm, &errors, &total, status, frame, bits,
+                                   cur, prev, enh, 3);
+    return total;
+#endif
 }
 
-static void write_decoded_frame(FILE *out, char fr[4][24], mbe_parms *cur, mbe_parms *prev, mbe_parms *enh, long *samples, long *errs_sum, long *errs2_sum){
-    short audio[160]; int errs=0, errs2=0;
-    decode_ambe(fr, audio, &errs, &errs2, cur, prev, enh);
-    *errs_sum += errs; *errs2_sum += errs2;
-    for(int i=0;i<160;i++){
-        int v = audio[i] * 2;
-        if(v>32767) v=32767; if(v<-32768) v=-32768;
-        le16(out, (uint16_t)(int16_t)v);
-        (*samples)++;
-    }
-}
-
-int main(int argc, char **argv){
-    if(argc != 3){ fprintf(stderr,"usage: %s input.ambe33 output.wav\n", argv[0]); return 2; }
-    FILE *in=fopen(argv[1],"rb"); if(!in){ perror("open input"); return 1; }
-    fseek(in,0,SEEK_END); long len=ftell(in); fseek(in,0,SEEK_SET);
-    uint8_t *data=malloc(len); if(!data){ perror("malloc"); return 1; }
-    if(fread(data,1,len,in)!=(size_t)len){ perror("read"); return 1; }
-    fclose(in);
-    long payloads = len / 33;
-    long total_samples = payloads * 3 * 160;
-    FILE *out=fopen(argv[2],"wb"); if(!out){ perror("open output"); return 1; }
-    wav_header(out, total_samples, 8000);
-    mbe_parms *cur=calloc(1,sizeof(mbe_parms)), *prev=calloc(1,sizeof(mbe_parms)), *enh=calloc(1,sizeof(mbe_parms));
-    mbe_initMbeParms(cur, prev, enh);
-    long samples=0, errs_sum=0, errs2_sum=0;
-    for(long off=0; off+33<=len; off+=33){
-        uint8_t dibits[132];
-        for(int i=0;i<33;i++){
-            uint8_t b=data[off+i];
-            dibits[i*4+0]=(b>>6)&3; dibits[i*4+1]=(b>>4)&3; dibits[i*4+2]=(b>>2)&3; dibits[i*4+3]=b&3;
+static int convert(FILE *in, long count, float *pcm, const char *path) {
+    mbe_parms cur = {0}, prev = {0}, enh = {0};
+    mbe_initMbeParms(&cur, &prev, &enh);
+    long errors = 0;
+    float peak = 1.0f;
+    for (long n = 0; n < count; ++n) {
+        uint8_t bytes[33], dibits[132];
+        if (fread(bytes, 1, sizeof bytes, in) != sizeof bytes) return 1;
+        for (int i = 0; i < 132; ++i)
+            dibits[i] = (bytes[i / 4] >> (6 - 2 * (i % 4))) & 3;
+        char frames[3][4][24] = {0};
+        int idx = 0;
+        fill_frame(frames[0], dibits, &idx, 0, 36);
+        fill_frame(frames[1], dibits, &idx, 0, 18);
+        idx += 24;  /* sync or embedded signalling */
+        fill_frame(frames[1], dibits, &idx, 18, 18);
+        fill_frame(frames[2], dibits, &idx, 0, 36);
+        for (int i = 0; i < 3; ++i) {
+            float *audio = pcm + n * 480 + i * 160;
+            int rc = decode_frame(frames[i], audio, &cur, &prev, &enh);
+            if (rc < 0) return 1;
+            errors += rc;
+            for (int j = 0; j < 160; ++j) {
+                if (!isfinite(audio[j])) return 1;
+                peak = fmaxf(peak, fabsf(audio[j]));
+            }
         }
-        char fr1[4][24]={{0}}, fr2[4][24]={{0}}, fr3[4][24]={{0}};
-        int idx=0;
-        fill_frame(fr1,dibits,&idx,0,36);
-        fill_frame(fr2,dibits,&idx,0,18);
-        idx += 24;
-        fill_frame(fr2,dibits,&idx,18,18);
-        fill_frame(fr3,dibits,&idx,0,36);
-        write_decoded_frame(out,fr1,cur,prev,enh,&samples,&errs_sum,&errs2_sum);
-        write_decoded_frame(out,fr2,cur,prev,enh,&samples,&errs_sum,&errs2_sum);
-        write_decoded_frame(out,fr3,cur,prev,enh,&samples,&errs_sum,&errs2_sum);
     }
-    fclose(out); free(data); free(cur); free(prev); free(enh);
-    fprintf(stderr,"decoded payloads=%ld samples=%ld seconds=%.2f errs=%ld errs2=%ld\n", payloads, samples, samples/8000.0, errs_sum, errs2_sum);
+    /* One gain for the entire transmission, with headroom for MP3 resampling. */
+    const float gain = 28000.0f / peak;
+    FILE *out = fopen(path, "wb");
+    if (!out) { perror("open output"); return 1; }
+    wav_header(out, count * 480, 8000);
+    for (long i = 0; i < count * 480; ++i)
+        le16(out, (uint16_t)(int16_t)lrintf(pcm[i] * gain));
+    int failed = ferror(out);
+    if (fclose(out) || failed) return 1;
+    fprintf(stderr, "decoded payloads=%ld seconds=%.2f errors=%ld\n",
+            count, count * 0.06, errors);
     return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s input.ambe33 output.wav\n", argv[0]);
+        return 2;
+    }
+    FILE *in = fopen(argv[1], "rb");
+    if (!in) { perror("open input"); return 1; }
+    long len = fseek(in, 0, SEEK_END) == 0 ? ftell(in) : -1;
+    if (len <= 0 || len % 33 || len / 33 > (UINT32_MAX - 36) / 960 ||
+        (size_t)(len / 33) > SIZE_MAX / 480 / sizeof(float)) {
+        fprintf(stderr, "invalid AMBE33 length\n");
+        fclose(in);
+        return 1;
+    }
+    rewind(in);
+    long count = len / 33;
+    float *pcm = calloc((size_t)count * 480, sizeof(float));
+    int rc = pcm ? convert(in, count, pcm, argv[2]) : 1;
+    free(pcm);
+    fclose(in);
+    return rc;
 }

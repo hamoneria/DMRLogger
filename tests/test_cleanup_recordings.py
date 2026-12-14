@@ -77,3 +77,26 @@ def test_max_bytes_deletes_oldest_until_under_limit(tmp_path: Path) -> None:
     assert result["deleted_groups"] == 1
     assert not old.with_suffix(".json").exists()
     assert new.with_suffix(".json").exists()
+
+
+def test_low_space_preserves_live_and_recent_calls(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "recordings"
+    old = make_group(root, "old", days_old=7)
+    recent = make_group(root, "recent", days_old=0)
+    live = root / "live.ambe33"
+    live.write_bytes(b"partial")
+    monkeypatch.setattr(c.os, "statvfs", lambda _: argparse.Namespace(f_bavail=0, f_frsize=1))
+    result = c.cleanup(args(tmp_path, protect_seconds=300, max_bytes=1, min_free_bytes=500, dry_run=False))
+    assert result["protected_groups"] == 2
+    assert not old.with_suffix(".json").exists()
+    assert live.exists() and recent.with_suffix(".json").exists()
+
+
+def test_age_cleanup_counts_toward_free_space_target(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "recordings"
+    make_group(root, "expired", days_old=15)
+    keep = make_group(root, "keep", days_old=1)
+    monkeypatch.setattr(c.os, "statvfs", lambda _: argparse.Namespace(f_bavail=0, f_frsize=1))
+    result = c.cleanup(args(tmp_path, min_free_bytes=10, dry_run=False))
+    assert result["deleted_groups"] == 1
+    assert keep.with_suffix(".json").exists()
